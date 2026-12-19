@@ -1,0 +1,172 @@
+name: build addon
+
+on:
+  push:
+    tags: ["*"]
+    branches: [ main ]
+
+  pull_request:
+    branches: [ main, master ]
+
+  workflow_dispatch:
+  workflow_call:
+
+# Every job reads the repository and no more. The release job asks for what it needs itself.
+permissions:
+  contents: read
+
+env:
+  # The NVDA release whose source pyright checks the add-on against.
+  NVDA_REF: release-2026.3.1
+
+jobs:
+  checks:
+    # Windows, because wxPython, which pyright needs to check the windows, has wheels only there.
+    runs-on: windows-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+    - name: Checkout NVDA's source beside it, for pyright
+      shell: bash
+      run: |
+        git clone --depth 1 --filter=blob:none --sparse --branch "$NVDA_REF" https://github.com/nvaccess/nvda.git ../nvda
+        git -C ../nvda sparse-checkout set source
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.0
+      with:
+        enable-cache: true
+    - name: Install tools
+      run: uv sync
+    - name: Lint
+      run: |
+        uv run ruff check .
+        uv run ruff format --check addon tests tools  # template files stay as upstream has them
+    - name: Type check
+      run: uv run pyright
+    - name: Unit tests
+      run: uv run python -m unittest discover -s tests -v
+    # The add-on uses the SQLite that comes with Windows, whatever its version. This runs the same tests on
+    # SQLite's own build from 2014, which is older than Windows 10. See tests/oldSqlite.py.
+    - name: Unit tests again, on a SQLite older than Windows 10
+      run: uv run python tests/oldSqlite.py
+
+  load-in-nvda:
+    # Loads the built add-on the way NVDA does at startup, from NVDA's own source, with the
+    # compiled parts of the same release unpacked from its installer. See tests/nvda/loadInNvda.py.
+    runs-on: windows-latest
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+    - name: Checkout NVDA's source beside it
+      shell: bash
+      run: |
+        git clone --depth 1 --filter=blob:none --sparse --branch "$NVDA_REF" https://github.com/nvaccess/nvda.git ../nvda
+        git -C ../nvda sparse-checkout set source
+    - name: Cache the NVDA release
+      id: release-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/nvda-release
+        key: nvda-release-${{ env.NVDA_REF }}
+    - name: Unpack the same NVDA release from its installer
+      if: steps.release-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        version="${NVDA_REF#release-}"
+        curl -sSfL -o "$RUNNER_TEMP/nvda.exe" "https://download.nvaccess.org/releases/$version/nvda_$version.exe"
+        7z x -y -o"$RUNNER_TEMP/nvda-release" "$RUNNER_TEMP/nvda.exe" > /dev/null
+        rm "$RUNNER_TEMP/nvda.exe"
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.0
+      with:
+        enable-cache: true
+    - name: Install tools
+      run: uv sync
+    - name: Build the add-on
+      run: uv run scons
+    - name: Install NVDA's runtime packages, at the versions it pins
+      shell: bash
+      run: |
+        uv run python tests/nvda/requirements.py ../nvda/pyproject.toml > "$RUNNER_TEMP/nvda-requirements.txt"
+        uv venv "$RUNNER_TEMP/nvda-env" --python 3.13
+        uv pip install --python "$RUNNER_TEMP/nvda-env/Scripts/python.exe" -r "$RUNNER_TEMP/nvda-requirements.txt"
+    - name: Load the add-on in NVDA
+      shell: bash
+      run: |
+        "$RUNNER_TEMP/nvda-env/Scripts/python.exe" tests/nvda/loadInNvda.py ../nvda/source "$RUNNER_TEMP/nvda-release/\$PLUGINSDIR/app" sceneTell-*.nvda-addon
+    # The release holds image descriptions back (addon/globalPlugins/sceneTell/features.py), and their code
+    # still ships. So the same test also loads a build with them, for the day they are turned on. Take this
+    # step out once the release has them.
+    - name: Load it again as a build with images
+      shell: bash
+      run: |
+        sed -i 's/^IMAGES = False$/IMAGES = True/' addon/globalPlugins/sceneTell/features.py
+        grep -q '^IMAGES = True$' addon/globalPlugins/sceneTell/features.py
+        uv run python tools/makeGuide.py
+        rm sceneTell-*.nvda-addon
+        uv run scons
+        "$RUNNER_TEMP/nvda-env/Scripts/python.exe" tests/nvda/loadInNvda.py ../nvda/source "$RUNNER_TEMP/nvda-release/\$PLUGINSDIR/app" sceneTell-*.nvda-addon
+
+  build:
+    needs: ["checks", "load-in-nvda"]
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repo
+      uses: actions/checkout@v7
+    - name: Install uv
+      uses: astral-sh/setup-uv@v10.4.0
+      with:
+        enable-cache: true
+    - name: Install dependencies
+      run: |
+        sudo apt-get update  -y
+        sudo apt-get install -y gettext
+        uv sync
+
+    - name: building addon
+      run: uv run scons && uv run scons pot
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: packaged_addon
+        path: |
+          ./*.nvda-addon
+        archive: false
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: translation_template
+        path: |
+          ./*.pot
+        archive: false
+
+  upload_release:
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    needs: ["build"]
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@v7
+    - name: download all artifacts
+      uses: actions/download-artifact@v8
+      with:
+        path: .
+        merge-multiple: true
+    - name: Display structure of downloaded files
+      run: ls -R
+    - name: Calculate sha256
+      run: |
+        echo -e "\nSHA256: " >> changelog.md
+        sha256sum *.nvda-addon >> changelog.md
+
+    - name: Release
+      uses: softprops/action-gh-release@v3
+      with:
+        files: |
+          *.nvda-addon
+          *.pot
+        body_path: changelog.md
+        fail_on_unmatched_files: true
+        prerelease: ${{ contains(github.ref, '-') }}
